@@ -1,10 +1,36 @@
 {
-  "note": "Manual switches read by the apps. A zone set to false is emptied at the next run and hidden in the apps. Only zones whose day-ahead price Energy-Charts serves under CC BY 4.0 (Bundesnetzagentur | SMARD.de) are listed.",
+  "note": "Manual switches read by the apps. A zone set to false is emptied at the next run and hidden in the apps. Only zones whose day-ahead price Energy-Charts serves under CC BY 4.0 (Bundesnetzagentur | SMARD.de) are listed. tempo_tariff (EUR incl. tax per kWh) only ranks hours against each other in the apps; update it when the regulated tariff moves (next: 1 Feb 2027).",
   "price_zones": {
-    "FR": true, "BE": true, "NL": true, "DE-LU": true, "AT": true, "CH": true,
-    "DK1": true, "DK2": true, "NO2": true, "PL": true, "SE4": true, "SI": true,
-    "HU": true, "CZ": true, "IT-North": true
+    "FR": true,
+    "BE": true,
+    "NL": true,
+    "DE-LU": true,
+    "AT": true,
+    "CH": true,
+    "DK1": true,
+    "DK2": true,
+    "NO2": true,
+    "PL": true,
+    "SE4": true,
+    "SI": true,
+    "HU": true,
+    "CZ": true,
+    "IT-North": true
   },
   "message": null,
-  "schema": 1
+  "schema": 1,
+  "tempo_tariff": {
+    "since": "2026-08-01",
+    "source": "EDF, grille de prix Tarif Bleu, applicable au 1er août 2026",
+    "offPeak": {
+      "BLUE": 0.1356,
+      "WHITE": 0.1536,
+      "RED": 0.1615
+    },
+    "peak": {
+      "BLUE": 0.1654,
+      "WHITE": 0.1921,
+      "RED": 0.7295
+    }
+  }
 }
