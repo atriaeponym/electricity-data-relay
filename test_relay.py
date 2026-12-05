@@ -1,0 +1,128 @@
+"""Unit tests of the relay's parsing and merging rules (no network): python3 -m unittest -v"""
+import datetime as dt
+import os
+import tempfile
+import unittest
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+import relay
+
+PARIS = ZoneInfo("Europe/Paris")
+
+
+class Tempo(unittest.TestCase):
+    def test_season(self):
+        self.assertEqual(relay.season_of(dt.date(2026, 12, 5)), "2026-2027")
+        self.assertEqual(relay.season_of(dt.date(2027, 8, 31)), "2026-2027")
+        self.assertEqual(relay.season_of(dt.date(2027, 9, 1)), "2027-2028")
+
+    def test_parse_rte(self):
+        doc = {"values": {"2026-12-06-fallback": "false", "2026-12-05": "WHITE", "2026-12-06": "BLUE",
+                          "2026-12-05-fallback": "true", "2026-12-07": "UNKNOWN"}}
+        self.assertEqual(relay.parse_rte_values(doc), {
+            "2026-12-05": {"c": "WHITE", "fallback": True},
+            "2026-12-06": {"c": "BLUE", "fallback": False},
+        })
+
+    def test_parse_fallback(self):
+        self.assertEqual(relay.parse_fallback({"dateJour": "2026-12-06", "codeJour": 3}),
+                         {"2026-12-06": {"c": "RED", "fallback": False, "src": "api-couleur-tempo.fr"}})
+        self.assertEqual(relay.parse_fallback({"dateJour": "2026-12-07", "codeJour": 0}), {})
+
+    def test_merge_keeps_two_seasons(self):
+        old = {"2025-08-31": {"c": "BLUE"}, "2025-09-01": {"c": "RED"}, "2026-12-05": {"c": "BLUE"}}
+        new = {"2026-12-05": {"c": "WHITE"}}
+        merged = relay.merge_tempo(old, new, dt.date(2026, 12, 5))
+        self.assertEqual(list(merged), ["2025-09-01", "2026-12-05"])
+        self.assertEqual(merged["2026-12-05"]["c"], "WHITE")
+
+
+class Prices(unittest.TestCase):
+    def doc(self, licence="CC BY 4.0 (creativecommons.org/licenses/by/4.0) from Bundesnetzagentur | SMARD.de"):
+        return {"license": licence, "timezone": "Europe/Paris", "interval_minutes": 15, "data": [
+            {"timestamp": "2026-12-05T00:15:00+01:00", "values": {"day_ahead_price": 249.834}},
+            {"timestamp": "2026-12-05T00:00:00+01:00", "values": {"day_ahead_price": -1.5}},
+            {"timestamp": "2026-12-05T00:30:00+01:00", "values": {"day_ahead_price": None}},
+        ]}
+
+    def test_parse_sorted_rounded_skips_null(self):
+        points, licence, tz, step = relay.parse_prices(self.doc())
+        self.assertEqual(points, [[1796425200, -1.5], [1796426100, 249.83]])
+        self.assertEqual((tz, step), ("Europe/Paris", 15))
+        self.assertTrue(relay.is_cc_by(licence))
+
+    def test_licence_check(self):
+        self.assertFalse(relay.is_cc_by("Private use only"))
+        self.assertFalse(relay.is_cc_by(None))
+        self.assertTrue(relay.is_cc_by("CC-BY 4.0"))
+
+    def test_merge_drops_old_and_overwrites(self):
+        merged = relay.merge_points([[100, 1.0], [200, 2.0]], [[200, 3.0], [300, 4.0]], 150)
+        self.assertEqual(merged, [[200, 3.0], [300, 4.0]])
+
+    def test_full_day_counts_quarter_hours_with_clock_changes(self):
+        def day(d):
+            start = dt.datetime.combine(d, dt.time(), PARIS)
+            end = dt.datetime.combine(d + dt.timedelta(days=1), dt.time(), PARIS)
+            n = int((end.timestamp() - start.timestamp()) // 900)  # aware datetimes in one zone subtract as wall time
+            return [[int(start.timestamp()) + 900 * i, 1.0] for i in range(n)], n
+        spring, n = day(dt.date(2027, 3, 28))
+        self.assertEqual(n, 92)
+        self.assertTrue(relay.has_full_day(spring, dt.date(2027, 3, 28), PARIS))
+        autumn, n = day(dt.date(2027, 10, 31))
+        self.assertEqual(n, 100)
+        self.assertFalse(relay.has_full_day(autumn[:50], dt.date(2027, 10, 31), PARIS))
+
+    def test_switched_off_and_non_cc_by_zones_are_emptied(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"FR": True, "ES": False}}), \
+                mock.patch.object(relay, "get_json", return_value=self.doc("Private use only")), \
+                mock.patch.object(relay.time, "sleep"):
+            relay.run_prices(today=dt.date(2026, 12, 5))
+            fr = relay.read_json(os.path.join(d, "prices", "FR.json"), None)
+            es = relay.read_json(os.path.join(d, "prices", "ES.json"), None)
+        self.assertEqual((fr["enabled"], fr["points"]), (False, []))
+        self.assertEqual((es["enabled"], es["points"]), (False, []))
+
+    def test_cc_by_zone_written_with_credit(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"FR": True}}), \
+                mock.patch.object(relay, "get_json", return_value=self.doc()), \
+                mock.patch.object(relay.time, "sleep"):
+            relay.run_prices(today=dt.date(2026, 12, 5))
+            fr = relay.read_json(os.path.join(d, "prices", "FR.json"), None)
+        self.assertTrue(fr["enabled"])
+        self.assertEqual(fr["credit"], "Bundesnetzagentur | SMARD.de")
+        self.assertEqual(len(fr["points"]), 2)
+
+
+    def test_no_call_before_noon_when_today_is_complete(self):
+        day = dt.date(2026, 12, 5)
+        start = int(dt.datetime.combine(day, dt.time(), PARIS).timestamp())
+        full = {"enabled": True, "timezone": "Europe/Paris", "points": [[start + 900 * i, 1.0] for i in range(96)]}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"FR": True}}), \
+                mock.patch.object(relay, "get_json") as get:
+            relay.write_json(os.path.join(d, "prices", "FR.json"), full)
+            relay.run_prices(today=day, hour=9)
+            get.assert_not_called()
+            get.return_value = self.doc()
+            relay.run_prices(today=day, hour=13)
+            get.assert_called_once()
+
+
+class Files(unittest.TestCase):
+    def test_write_only_on_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.json")
+            self.assertTrue(relay.write_json(p, {"a": 1, "fetched_at": "1"}))
+            self.assertFalse(relay.write_json(p, {"a": 1, "fetched_at": "2"}))
+            self.assertTrue(relay.write_json(p, {"a": 2, "fetched_at": "3"}))
+
+
+if __name__ == "__main__":
+    unittest.main()

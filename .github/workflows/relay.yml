@@ -1,0 +1,51 @@
+name: relay
+
+# Copies the public signals into docs/v1/ (served by GitHub Pages from main /docs).
+# Tempo: the colour of tomorrow is official at 10:30 Paris (09:30 UTC in winter, 08:30 in summer); the runs around
+# it and at 04:10 UTC (before the Tempo day starts at 06:00) catch it. Prices: published ~13:00 Paris; relay.py
+# skips every zone whose wanted day is already complete, so most runs make no price call at all.
+on:
+  schedule:
+    - cron: '10 4 * * *'
+    - cron: '40 8 * * *'
+    - cron: '40 9 * * *'
+    - cron: '15 10 * * *'
+    - cron: '20 11 * * *'
+    - cron: '5 12,13,15,19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: relay
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Tests
+        run: python3 -m unittest -q
+      - name: Tempo
+        run: python3 relay.py tempo
+      - name: Prices
+        if: ${{ !cancelled() }}
+        run: python3 relay.py prices
+      - name: Config
+        if: ${{ !cancelled() }}
+        run: python3 relay.py config
+      - name: Publish
+        if: ${{ !cancelled() }}
+        run: |
+          git config user.name "Atria.Eponym"
+          git config user.email "noreply@atriaeponym.com"
+          git add docs
+          if git diff --cached --quiet; then echo "nothing new"; exit 0; fi
+          git commit -q -m "data: $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q

@@ -1,0 +1,10 @@
+{
+  "note": "Manual switches read by the apps. A zone set to false is emptied at the next run and hidden in the apps. Only zones whose day-ahead price Energy-Charts serves under CC BY 4.0 (Bundesnetzagentur | SMARD.de) are listed.",
+  "price_zones": {
+    "FR": true, "BE": true, "NL": true, "DE-LU": true, "AT": true, "CH": true,
+    "DK1": true, "DK2": true, "NO2": true, "PL": true, "SE4": true, "SI": true,
+    "HU": true, "CZ": true, "IT-North": true
+  },
+  "message": null,
+  "schema": 1
+}
