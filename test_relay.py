@@ -1,8 +1,10 @@
 """Unit tests of the relay's parsing and merging rules (no network): python3 -m unittest -v"""
 import datetime as dt
 import os
+import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -134,6 +136,38 @@ class Prices(unittest.TestCase):
             self.assertEqual(get.call_count, 1 + 3)
             relay.run_prices(today=day, hour=14)
             self.assertEqual(get.call_count, 1 + 3)
+
+
+class Publish(unittest.TestCase):
+    """06/12/2026: a run's push was rejected (« fetch first ») because main had moved during the run."""
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+    def test_rebases_on_a_moved_main_and_keeps_its_own_data(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "publish.sh")
+        with tempfile.TemporaryDirectory() as d:
+            origin, a, b = (os.path.join(d, n) for n in ("origin.git", "a", "b"))
+            self.git(d, "init", "-q", "--bare", "-b", "main", origin)
+            self.git(d, "clone", "-q", origin, a)
+            os.makedirs(os.path.join(a, "docs"))
+            for name, text in (("docs/tempo.json", "old\n"), ("README.md", "r\n")):
+                Path(a, name).write_text(text)
+            self.git(a, "add", ".")
+            self.git(a, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
+            self.git(a, "push", "-q", "origin", "main")
+            self.git(d, "clone", "-q", origin, b)
+            # run A starts, then run B and a code push land on main before A publishes
+            Path(b, "docs/tempo.json").write_text("from B\n")
+            Path(b, "README.md").write_text("code change\n")
+            subprocess.run([script], cwd=b, check=True, capture_output=True)
+            Path(a, "docs/tempo.json").write_text("from A, newer\n")
+            out = subprocess.run([script], cwd=a, check=True, capture_output=True, text=True).stdout
+            self.assertIn("push rejected", out)
+            self.assertIn("published (attempt 2)", out)
+            self.git(b, "pull", "-q")
+            self.assertEqual(Path(b, "docs/tempo.json").read_text(), "from A, newer\n")
+            self.assertEqual(Path(b, "README.md").read_text(), "code change\n")
 
 
 class Files(unittest.TestCase):
