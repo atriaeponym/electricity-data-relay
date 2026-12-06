@@ -6,12 +6,11 @@ name: relay
 # skips every zone whose wanted day is already complete, so most runs make no price call at all.
 on:
   schedule:
-    - cron: '10 4 * * *'
-    - cron: '40 8 * * *'
-    - cron: '40 9 * * *'
-    - cron: '15 10 * * *'
-    - cron: '20 11 * * *'
-    - cron: '5 12,13,15,19 * * *'
+    # GitHub drops many scheduled runs (06/12/2026: one run in 17 h), so the windows are tried often (UTC):
+    # Tempo for tomorrow is published by RTE about 09:40 UTC, the day-ahead prices about 11:45 UTC.
+    - cron: '*/10 9-12 * * *'
+    # and once an hour the rest of the day, as a fallback
+    - cron: '7 * * * *'
   workflow_dispatch:
 
 permissions:
