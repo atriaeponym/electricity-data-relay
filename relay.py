@@ -255,6 +255,13 @@ def run_prices(only=None, today=None, hour=None):
         }
         changed = write_json(path, data)
         print(f"prices {zone}: {len(points)} new points, {len(data['points'])} kept, changed={changed}")
+        # Europe's day-ahead auction is coupled: its results come out for every zone at once. A zone still without
+        # tomorrow means none has it yet: the other zones would cost one spaced call each (31 s) for nothing.
+        if wanted == tomorrow and not has_full_day(data["points"], wanted, ZoneInfo(tz or "Europe/Paris")):
+            rest = zones[zones.index(zone) + 1:]
+            if rest:
+                print(f"prices: {wanted} not published yet, {len(rest)} zones left for the next run")
+            break
 
 
 def run_config():

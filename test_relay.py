@@ -114,6 +114,27 @@ class Prices(unittest.TestCase):
             relay.run_prices(today=day, hour=13)
             get.assert_called_once()
 
+    def test_one_call_while_tomorrow_is_not_published(self):
+        """06/12/2026: every afternoon run before the auction results made 14 spaced calls (7 min) for nothing."""
+        zones = {"FR": True, "BE": True, "NL": True}
+        day = dt.date(2026, 12, 5)
+        start = int(dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), PARIS).timestamp())
+        published = dict(self.doc(), data=[{"timestamp": dt.datetime.fromtimestamp(start + 900 * i, PARIS).isoformat(),
+                                             "values": {"day_ahead_price": 50.0}} for i in range(96)])
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": zones}), \
+                mock.patch.object(relay.time, "sleep") as sleep, \
+                mock.patch.object(relay, "get_json", return_value=self.doc()) as get:
+            relay.run_prices(today=day, hour=13)
+            self.assertEqual(get.call_count, 1)
+            sleep.assert_not_called()
+            get.return_value = published
+            relay.run_prices(today=day, hour=13)
+            self.assertEqual(get.call_count, 1 + 3)
+            relay.run_prices(today=day, hour=14)
+            self.assertEqual(get.call_count, 1 + 3)
+
 
 class Files(unittest.TestCase):
     def test_write_only_on_change(self):
