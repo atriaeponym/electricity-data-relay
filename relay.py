@@ -339,7 +339,9 @@ def run_prices(only=None, today=None, hour=None, budget_s=None):
             publish()
         # Europe's day-ahead auction is coupled: its results come out for every zone at once. A zone still without
         # tomorrow means none has it yet: the other zones would cost one spaced call each (31 s) for nothing.
-        if wanted == tomorrow and not not_out and not has_full_day(data["points"], wanted, ZoneInfo(tz or "Europe/Paris")):
+        # (SMARD.de publishes a few hours after Energy-Charts: only an Energy-Charts answer says tomorrow is not out)
+        if wanted == tomorrow and not not_out and via.startswith("Energy-Charts") \
+                and not has_full_day(data["points"], wanted, ZoneInfo(tz or "Europe/Paris")):
             not_out = True
             print(f"prices: {wanted} not published yet, only zones that also lack today are read in this run")
 

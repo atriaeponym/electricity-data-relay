@@ -255,6 +255,22 @@ class SmardFallback(unittest.TestCase):
         # 31/12, 01/01 and the 02/01 quarter-hours the week file holds (it ends 03/01 24:00 Berlin)
         self.assertEqual(len(fr["points"]), 3 * 96)
 
+    def test_smard_without_tomorrow_does_not_hold_back_the_other_zones(self):
+        """01/01/2027 21:50: SMARD had no 02/01 for PL yet while Energy-Charts had it for the other zones."""
+        start = int(dt.datetime.combine(self.day, dt.time(), PARIS).timestamp())
+        full = {"enabled": True, "timezone": "Europe/Paris", "points": [[start + 900 * i, 1.0] for i in range(96)]}
+        week = relay.SMARD_SERIES.format(f=254, ts=self.week)
+        self.answers[week] = {"series": [p for p in self.answers[week]["series"] if p[0] < (start + 86400) * 1000]}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"FR": True, "BE": True}}), \
+                mock.patch.object(relay.time, "sleep"), \
+                mock.patch.object(relay, "get_json", side_effect=lambda url, **kw: Prices().doc() if "BE" in url else self.fake(url)) as get:
+            for z in ("FR", "BE"):
+                relay.write_json(os.path.join(d, "prices", f"{z}.json"), full)
+            relay.run_prices(today=self.day, hour=21)
+            self.assertTrue(any("bzn=BE" in c.args[0] for c in get.call_args_list))
+
     def test_a_zone_without_smard_keeps_its_file(self):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(relay, "OUT", d), \
