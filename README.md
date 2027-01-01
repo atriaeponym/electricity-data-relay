@@ -10,7 +10,7 @@ Files (`https://atriaeponym.github.io/electricity-data-relay/v1/…`):
 | File | Content | Source and licence |
 |---|---|---|
 | `tempo.json` | Tempo day colours (BLUE / WHITE / RED), current and previous season; a day runs 06:00 → 06:00 Paris | RTE public calendar (services-rte.com); reuse allowed with the source named (RTE terms, art. 9). Fallback: api-couleur-tempo.fr |
-| `prices/<zone>.json` | Day-ahead prices, EUR/MWh, 15-minute steps, last 8 days to tomorrow | Bundesnetzagentur \| SMARD.de, CC BY 4.0, via Energy-Charts (Fraunhofer ISE). Only zones Energy-Charts serves under CC BY; a zone whose licence changes is emptied automatically |
+| `prices/<zone>.json` | Day-ahead prices, EUR/MWh, 15-minute steps, last 8 days to tomorrow | Bundesnetzagentur \| SMARD.de, CC BY 4.0, via Energy-Charts (Fraunhofer ISE), or read from SMARD.de directly for FR, PL and SE4 when Energy-Charts fails (`via` names the one used). Only zones Energy-Charts serves under CC BY; a zone whose licence changes is emptied automatically |
 | `config.json` | Manual switches: a price zone set to `false` is emptied and hidden in the apps | — |
 
 Run: `.github/workflows/relay.yml` (scheduled), or locally `python3 relay.py tempo|prices|config`.

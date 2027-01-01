@@ -2,9 +2,10 @@
 """Copies public electricity signals into static JSON files under docs/v1/, served by GitHub Pages.
 
   python3 relay.py tempo     # Tempo colours (RTE public calendar), current and previous season
-  python3 relay.py prices    # day-ahead prices per bidding zone (Energy-Charts, CC BY 4.0 zones only)
+  python3 relay.py prices    # day-ahead prices per bidding zone (Energy-Charts, CC BY 4.0 zones only; SMARD.de
+                             # directly for FR, PL and SE4 when Energy-Charts fails)
   python3 relay.py config    # copies config.json (manual switches) to docs/v1/config.json
-  python3 relay.py health    # fails (exit 1) once per outage: when a zone or Tempo newly falls 36 h behind
+  python3 relay.py health    # fails (exit 1) once per outage: when a zone newly falls 24 h behind, or Tempo 36 h
 
 Standard library only. No user data ever reaches this relay: phones only download the files it writes.
 """
@@ -26,6 +27,13 @@ TEMPO_LIGHT = "https://www.services-rte.com/cms/open_data/v1/tempoLight"
 TEMPO_SEASON = "https://www.services-rte.com/cms/open_data/v1/tempo?season={season}"
 TEMPO_FALLBACK = "https://www.api-couleur-tempo.fr/api/jourTempo/{which}"
 PRICE_URL = "https://api.energy-charts.info/v2/price?bzn={zone}&start={start}&end={end}"
+# SMARD.de, the Bundesnetzagentur's platform Energy-Charts credits for these prices: same values, quarter-hours and
+# unit (checked 01/01/2027 on 7 to 9 days per zone). Its data is « for free use » (§ 111d EnWG) under CC BY 4.0,
+# credit « Bundesnetzagentur | SMARD.de » (smard.de/home/datennutzung). Used only when Energy-Charts fails.
+SMARD_INDEX = "https://www.smard.de/app/chart_data/{f}/DE/index_quarterhour.json"
+SMARD_SERIES = "https://www.smard.de/app/chart_data/{f}/DE/{f}_DE_quarterhour_{ts}.json"
+SMARD_FILTERS = {"FR": 254, "PL": 257, "SE4": 258}
+SMARD_LICENCE = "CC BY 4.0 (creativecommons.org/licenses/by/4.0) from Bundesnetzagentur | SMARD.de"
 
 COLOURS = {"BLUE", "WHITE", "RED"}
 # api-couleur-tempo.fr codes: 1 blue, 2 white, 3 red (0 = not known yet)
@@ -41,10 +49,16 @@ PARIS = ZoneInfo("Europe/Paris")
 PRICE_TIMEOUT_S = 25
 PRICE_TRIES = 2
 PRICE_BUDGET_S = 15 * 60
+# Zones without a SMARD copy get a longer wait and 2 more tries, while the price budget allows (at most 3 x 60 s
+# plus 2 waits of 31 s a zone).
+PRICE_SLOW_ZONES = {"HU": (3, 60)}
 # A zone (or Tempo) whose data is older than this is late. The health step fails the run once per outage: the late
 # keys already reported are kept in docs/v1/health.json, a key leaves it when its data is back, and a run fails again
 # only when a new key falls behind (the relay runs every 10 min at times: one mail per outage, not dozens a day).
-STALE_HOURS = 36
+# 24 h for a zone: one missing day is an outage (29/12/2026: three zones were 3 days late before the first mail).
+# 36 h for Tempo: its fetched_at moves only when a colour changes, once a day at a time that varies.
+STALE_HOURS = 24
+TEMPO_STALE_HOURS = 36
 
 
 def now_utc():
@@ -210,6 +224,21 @@ def has_full_day(points, day, tz):
     return sum(1 for t, _ in points if start <= t < end) >= 92
 
 
+def smard_points(zone, start_s, end_s):
+    """SMARD quarter-hour day-ahead prices of [zone] in [start_s, end_s) -> [[unix_s, eur_mwh], …] (EUR/MWh).
+    Its series are weekly files named by their first millisecond: only those that can overlap the window are read."""
+    f = SMARD_FILTERS[zone]
+    stamps = get_json(SMARD_INDEX.format(f=f), tries=2, timeout=PRICE_TIMEOUT_S)["timestamps"]
+    wanted = [ts for ts in stamps if (start_s - 8 * 86400) * 1000 < ts < end_s * 1000]
+    points = []
+    for ts in wanted:
+        for t_ms, price in get_json(SMARD_SERIES.format(f=f, ts=ts), tries=2, timeout=PRICE_TIMEOUT_S)["series"]:
+            if price is not None and start_s <= t_ms // 1000 < end_s:
+                points.append([t_ms // 1000, round(float(price), 2)])
+    points.sort()
+    return points
+
+
 def zone_disabled(cfg, zone):
     return zone not in cfg.get("price_zones", {}) or not cfg["price_zones"][zone]
 
@@ -252,14 +281,32 @@ def run_prices(only=None, today=None, hour=None, budget_s=None):
         if calls:
             time.sleep(PRICE_SPACING_S)
         calls += 1
+        tries, timeout = PRICE_TRIES, PRICE_TIMEOUT_S
+        if zone in PRICE_SLOW_ZONES:
+            slow_tries, slow_timeout = PRICE_SLOW_ZONES[zone]
+            if budget_s - (time.monotonic() - started) >= slow_tries * (slow_timeout + PRICE_SPACING_S):
+                tries, timeout = slow_tries, slow_timeout
+        via = "Energy-Charts (Fraunhofer ISE)"
         try:
             doc = get_json(PRICE_URL.format(zone=zone, start=(today - dt.timedelta(days=1)).isoformat(),
                                             end=tomorrow.isoformat()),
-                           tries=PRICE_TRIES, timeout=PRICE_TIMEOUT_S, max_wait=PRICE_SPACING_S)
+                           tries=tries, timeout=timeout, max_wait=PRICE_SPACING_S)
+            points, licence, tz, step = parse_prices(doc)
         except Exception as e:
-            print(f"prices {zone}: failed ({e}), previous file kept", file=sys.stderr)
-            continue
-        points, licence, tz, step = parse_prices(doc)
+            if zone not in SMARD_FILTERS:
+                print(f"prices {zone}: failed ({e}), previous file kept", file=sys.stderr)
+                continue
+            print(f"prices {zone}: Energy-Charts failed ({e}), reading SMARD.de", file=sys.stderr)
+            tz = old.get("timezone") or "Europe/Paris"
+            zone_tz = ZoneInfo(tz)
+            start_s = int(dt.datetime.combine(today - dt.timedelta(days=1), dt.time(), zone_tz).timestamp())
+            end_s = int(dt.datetime.combine(tomorrow + dt.timedelta(days=1), dt.time(), zone_tz).timestamp())
+            try:
+                points = smard_points(zone, start_s, end_s)
+            except Exception as e2:
+                print(f"prices {zone}: SMARD.de failed too ({e2}), previous file kept", file=sys.stderr)
+                continue
+            licence, step, via = SMARD_LICENCE, 15, "SMARD.de (Bundesnetzagentur)"
         if not is_cc_by(licence):
             # the source no longer grants CC BY for this zone: nothing is shown for it
             write_json(path, {"schema": 1, "zone": zone, "enabled": False, "points": [], "licence": licence,
@@ -276,7 +323,7 @@ def run_prices(only=None, today=None, hour=None, budget_s=None):
             "timezone": tz,
             "licence": licence,
             "credit": "Bundesnetzagentur | SMARD.de",
-            "via": "Energy-Charts (Fraunhofer ISE)",
+            "via": via,
             "fetched_at": iso(now_utc()),
             "points": merge_points(old.get("points", []) if old.get("enabled") else [], points, keep_from),
         }
@@ -294,7 +341,7 @@ def run_prices(only=None, today=None, hour=None, budget_s=None):
 
 
 def stale(now=None):
-    """Lines naming every enabled zone, and Tempo, that is more than STALE_HOURS behind; empty when all is fresh.
+    """Lines naming every enabled zone more than STALE_HOURS behind, and Tempo more than TEMPO_STALE_HOURS; empty when all is fresh.
     A zone is behind by the time between the end of its last price and the end of today (Paris); Tempo by the age
     of its last successful read."""
     now = now or now_utc()
@@ -320,7 +367,7 @@ def stale(now=None):
         age = (now - dt.datetime.fromisoformat(tempo["fetched_at"].replace("Z", "+00:00"))).total_seconds() / 3600
     except (KeyError, ValueError):
         age = float("inf")
-    if age > STALE_HOURS:
+    if age > TEMPO_STALE_HOURS:
         out.append(f"tempo: last read {age:.0f} h ago")
     return out
 

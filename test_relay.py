@@ -156,12 +156,12 @@ class SlowSource(unittest.TestCase):
         doc = Prices().doc()
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(relay, "OUT", d), \
-                mock.patch.object(relay, "load_config", return_value={"price_zones": {"FR": True, "BE": True, "NL": True}}), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"CZ": True, "BE": True, "NL": True}}), \
                 mock.patch.object(relay.time, "sleep"), \
                 mock.patch.object(relay, "publish") as pub, \
                 mock.patch.object(relay, "get_json", side_effect=[RuntimeError("504"), doc, doc]) as get:
             relay.run_prices(today=dt.date(2026, 12, 5), hour=9)
-            self.assertEqual(get.call_count, 3)  # the failing FR does not stop BE and NL
+            self.assertEqual(get.call_count, 3)  # the failing CZ does not stop BE and NL
             self.assertEqual(pub.call_count, 2)  # BE and NL pushed as soon as read
             get.reset_mock(side_effect=True)
             relay.run_prices(today=dt.date(2026, 12, 5), hour=9, budget_s=-1)
@@ -176,7 +176,7 @@ class SlowSource(unittest.TestCase):
             relay.publish()
             run.assert_called_once()
 
-    def test_health_names_zones_and_tempo_more_than_36_h_behind(self):
+    def test_health_names_zones_24_h_and_tempo_36_h_behind(self):
         now = dt.datetime(2027, 1, 1, 1, 30, tzinfo=dt.timezone.utc)
         def zone(last_paris):
             t = int(dt.datetime.fromisoformat(last_paris).replace(tzinfo=PARIS).timestamp())
@@ -191,9 +191,65 @@ class SlowSource(unittest.TestCase):
             lines = relay.stale(now)
             self.assertEqual(len(lines), 1)
             self.assertIn("prices FR: 72 h behind", lines[0])  # 30/12, 31/12 and 01/01 missing
+            self.assertFalse(any(l.startswith("tempo:") for l in relay.stale(now + dt.timedelta(hours=12))))  # 26 h: not late
             lines = relay.stale(now + dt.timedelta(days=1))
             self.assertTrue(any(l.startswith("tempo:") for l in lines))
+            self.assertIn("prices DE-LU: 48 h behind", [l[:len("prices DE-LU: 48 h behind")] for l in lines])  # one missing day is enough
             self.assertTrue(any("DE-LU" in l for l in lines))
+
+
+class SmardFallback(unittest.TestCase):
+    """01/01/2027: Energy-Charts timed out for hours; SMARD.de serves the same prices for FR, PL and SE4."""
+
+    def setUp(self):
+        self.day = dt.date(2027, 1, 1)
+        week = int(dt.datetime(2026, 12, 28, tzinfo=ZoneInfo("Europe/Berlin")).timestamp()) * 1000
+        self.week = week
+        self.start = int(dt.datetime.combine(self.day - dt.timedelta(days=1), dt.time(), PARIS).timestamp())
+        series = [[week + 900_000 * i, 80.123] for i in range(7 * 96)] + [[week + 7 * 96 * 900_000, None]]
+        self.answers = {relay.SMARD_INDEX.format(f=254): {"timestamps": [week - 7 * 86400_000 * 2, week - 7 * 86400_000, week]},
+                        relay.SMARD_SERIES.format(f=254, ts=week): {"series": series},
+                        relay.SMARD_SERIES.format(f=254, ts=week - 7 * 86400_000): {"series": []}}
+
+    def fake(self, url, **kw):
+        if "energy-charts" in url:
+            raise RuntimeError("504")
+        return self.answers[url]
+
+    def test_fr_is_read_from_smard_when_energy_charts_fails(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"FR": True}}), \
+                mock.patch.object(relay, "get_json", side_effect=self.fake) as get:
+            relay.run_prices(today=self.day, hour=9)
+            fr = relay.read_json(os.path.join(d, "prices", "FR.json"), {})
+        urls = [c.args[0] for c in get.call_args_list]
+        self.assertEqual(len(urls), 3)   # Energy-Charts, the index, the only week that overlaps 31/12-02/01
+        self.assertEqual(fr["via"], "SMARD.de (Bundesnetzagentur)")
+        self.assertEqual(fr["credit"], "Bundesnetzagentur | SMARD.de")
+        self.assertTrue(relay.is_cc_by(fr["licence"]))
+        self.assertEqual((fr["unit"], fr["step_min"]), ("EUR/MWh", 15))
+        self.assertEqual(fr["points"][0], [self.start, 80.12])
+        # 31/12, 01/01 and the 02/01 quarter-hours the week file holds (it ends 03/01 24:00 Berlin)
+        self.assertEqual(len(fr["points"]), 3 * 96)
+
+    def test_a_zone_without_smard_keeps_its_file(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"CZ": True}}), \
+                mock.patch.object(relay, "get_json", side_effect=self.fake) as get:
+            relay.run_prices(today=self.day, hour=9)
+            self.assertEqual(get.call_count, 1)
+            self.assertFalse(os.path.exists(os.path.join(d, "prices", "CZ.json")))
+
+    def test_hungary_gets_three_tries_of_60_s_within_the_budget(self):
+        for budget, expected in ((relay.PRICE_BUDGET_S, (3, 60)), (200, (relay.PRICE_TRIES, relay.PRICE_TIMEOUT_S))):
+            with tempfile.TemporaryDirectory() as d, \
+                    mock.patch.object(relay, "OUT", d), \
+                    mock.patch.object(relay, "load_config", return_value={"price_zones": {"HU": True}}), \
+                    mock.patch.object(relay, "get_json", side_effect=RuntimeError("504")) as get:
+                relay.run_prices(today=self.day, hour=9, budget_s=budget)
+                self.assertEqual((get.call_args.kwargs["tries"], get.call_args.kwargs["timeout"]), expected)
 
 
 class HealthOncePerOutage(unittest.TestCase):

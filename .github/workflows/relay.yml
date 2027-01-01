@@ -41,7 +41,7 @@ jobs:
       - name: Publish Tempo
         if: ${{ !cancelled() }}
         run: ./publish.sh
-      # each zone is pushed as soon as it is read (RELAY_PUBLISH); a zone gets 2 calls of 25 s at most and the step
+      # each zone is pushed as soon as it is read (RELAY_PUBLISH); a zone gets 2 calls of 25 s (HU: 3 of 60 s, FR, PL, SE4: then SMARD.de) and the step
       # stops starting zones after 15 min, so the job never reaches its limit before publishing
       - name: Prices
         if: ${{ !cancelled() }}
@@ -52,7 +52,7 @@ jobs:
       - name: Config
         if: ${{ !cancelled() }}
         run: python3 relay.py config
-      # fails the run (GitHub mails the owner) once per outage, when a zone or Tempo newly falls 36 h behind
+      # fails the run (GitHub mails the owner) once per outage, when a zone newly falls 24 h behind (Tempo: 36 h)
       # (29/12-31/12/2026: the prices stopped for 3 days without a signal); the keys already reported are kept in
       # docs/v1/health.json, published just after, so the next runs end green while the state stays in their summary
       - name: Health
