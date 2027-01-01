@@ -128,6 +128,11 @@ class Prices(unittest.TestCase):
                 mock.patch.object(relay, "load_config", return_value={"price_zones": zones}), \
                 mock.patch.object(relay.time, "sleep") as sleep, \
                 mock.patch.object(relay, "get_json", return_value=self.doc()) as get:
+            today = int(dt.datetime.combine(day, dt.time(), PARIS).timestamp())
+            for z in zones:   # today complete everywhere: only tomorrow is awaited
+                relay.write_json(os.path.join(d, "prices", f"{z}.json"),
+                                 {"enabled": True, "timezone": "Europe/Paris",
+                                  "points": [[today + 900 * i, 1.0] for i in range(96)]})
             relay.run_prices(today=day, hour=13)
             self.assertEqual(get.call_count, 1)
             sleep.assert_not_called()
@@ -196,6 +201,23 @@ class SlowSource(unittest.TestCase):
             self.assertTrue(any(l.startswith("tempo:") for l in lines))
             self.assertIn("prices DE-LU: 48 h behind", [l[:len("prices DE-LU: 48 h behind")] for l in lines])  # one missing day is enough
             self.assertTrue(any("DE-LU" in l for l in lines))
+
+
+class LateZones(unittest.TestCase):
+    def test_a_zone_without_today_is_read_even_when_tomorrow_is_not_out(self):
+        """01/01/2027: FR had no 02/01 yet, so PL and SE4, 3 days late, were never tried again."""
+        day = dt.date(2027, 1, 1)
+        start = int(dt.datetime.combine(day, dt.time(), PARIS).timestamp())
+        full = {"enabled": True, "timezone": "Europe/Paris", "points": [[start + 900 * i, 1.0] for i in range(96)]}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"FR": True, "BE": True, "PL": True}}), \
+                mock.patch.object(relay.time, "sleep"), \
+                mock.patch.object(relay, "get_json", return_value=Prices().doc()) as get:
+            relay.write_json(os.path.join(d, "prices", "FR.json"), full)
+            relay.write_json(os.path.join(d, "prices", "BE.json"), full)
+            relay.run_prices(today=day, hour=21)
+            self.assertEqual([c.args[0].split("bzn=")[1][:2] for c in get.call_args_list], ["FR", "PL"])
 
 
 class SmardFallback(unittest.TestCase):

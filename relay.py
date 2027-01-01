@@ -264,6 +264,7 @@ def run_prices(only=None, today=None, hour=None, budget_s=None):
     keep_from = int(dt.datetime.combine(today - dt.timedelta(days=PRICE_DAYS_KEPT), dt.time(),
                                         dt.timezone.utc).timestamp())
     calls = 0
+    not_out = False   # tomorrow is not published yet (seen on an earlier zone this run)
     for zone in zones:
         path = os.path.join(OUT, "prices", f"{zone}.json")
         old = read_json(path, {"points": []})
@@ -274,6 +275,11 @@ def run_prices(only=None, today=None, hour=None, budget_s=None):
         if old.get("enabled") and has_full_day(old.get("points", []), wanted,
                                                ZoneInfo(old.get("timezone") or "Europe/Paris")):
             print(f"prices {zone}: {wanted} already complete")
+            continue
+        # a zone that only lacks tomorrow waits with the others; one that also lacks today is still read
+        # (01/01/2027: PL and SE4, 3 days late, were never tried again once FR said tomorrow was not out)
+        if not_out and old.get("enabled") and has_full_day(old.get("points", []), today,
+                                                           ZoneInfo(old.get("timezone") or "Europe/Paris")):
             continue
         if time.monotonic() - started > budget_s:
             print(f"prices: time budget spent, {zone} and the zones after it wait for the next run", file=sys.stderr)
@@ -333,11 +339,9 @@ def run_prices(only=None, today=None, hour=None, budget_s=None):
             publish()
         # Europe's day-ahead auction is coupled: its results come out for every zone at once. A zone still without
         # tomorrow means none has it yet: the other zones would cost one spaced call each (31 s) for nothing.
-        if wanted == tomorrow and not has_full_day(data["points"], wanted, ZoneInfo(tz or "Europe/Paris")):
-            rest = zones[zones.index(zone) + 1:]
-            if rest:
-                print(f"prices: {wanted} not published yet, {len(rest)} zones left for the next run")
-            break
+        if wanted == tomorrow and not not_out and not has_full_day(data["points"], wanted, ZoneInfo(tz or "Europe/Paris")):
+            not_out = True
+            print(f"prices: {wanted} not published yet, only zones that also lack today are read in this run")
 
 
 def stale(now=None):
