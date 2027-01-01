@@ -138,6 +138,64 @@ class Prices(unittest.TestCase):
             self.assertEqual(get.call_count, 1 + 3)
 
 
+class SlowSource(unittest.TestCase):
+    """29/12-31/12/2026: Energy-Charts answered 504 after 30 s for most zones and no run published for 3 days."""
+
+    def test_a_failing_zone_costs_two_short_calls(self):
+        err = relay.urllib.error.HTTPError("https://example.invalid/p", 504, "Gateway Time-out", {}, None)
+        with mock.patch.object(relay.urllib.request, "urlopen", side_effect=err) as op, \
+                mock.patch.object(relay.time, "sleep") as sleep:
+            with self.assertRaises(RuntimeError):
+                relay.get_json("https://example.invalid/p", tries=relay.PRICE_TRIES, timeout=relay.PRICE_TIMEOUT_S, max_wait=relay.PRICE_SPACING_S)
+        self.assertEqual(op.call_count, 2)
+        self.assertEqual(op.call_args.kwargs["timeout"], 25)
+        self.assertEqual(sleep.call_count, 1)  # no wait after the last try
+        self.assertLessEqual(sleep.call_args.args[0], relay.PRICE_SPACING_S)
+
+    def test_budget_stops_new_zones_and_each_read_zone_is_published(self):
+        doc = Prices().doc()
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"FR": True, "BE": True, "NL": True}}), \
+                mock.patch.object(relay.time, "sleep"), \
+                mock.patch.object(relay, "publish") as pub, \
+                mock.patch.object(relay, "get_json", side_effect=[RuntimeError("504"), doc, doc]) as get:
+            relay.run_prices(today=dt.date(2026, 12, 5), hour=9)
+            self.assertEqual(get.call_count, 3)  # the failing FR does not stop BE and NL
+            self.assertEqual(pub.call_count, 2)  # BE and NL pushed as soon as read
+            get.reset_mock(side_effect=True)
+            relay.run_prices(today=dt.date(2026, 12, 5), hour=9, budget_s=-1)
+            get.assert_not_called()
+
+    def test_publish_runs_only_in_the_workflow(self):
+        with mock.patch.object(relay.subprocess, "run") as run, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RELAY_PUBLISH", None)
+            relay.publish()
+            run.assert_not_called()
+            os.environ["RELAY_PUBLISH"] = "1"
+            relay.publish()
+            run.assert_called_once()
+
+    def test_health_names_zones_and_tempo_more_than_36_h_behind(self):
+        now = dt.datetime(2027, 1, 1, 1, 30, tzinfo=dt.timezone.utc)
+        def zone(last_paris):
+            t = int(dt.datetime.fromisoformat(last_paris).replace(tzinfo=PARIS).timestamp())
+            return {"enabled": True, "step_min": 15, "points": [[t, 50.0]]}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config",
+                                  return_value={"price_zones": {"FR": True, "DE-LU": True, "ES": False}}):
+            relay.write_json(os.path.join(d, "prices", "FR.json"), zone("2026-12-29T23:45"))     # the real outage
+            relay.write_json(os.path.join(d, "prices", "DE-LU.json"), zone("2026-12-31T23:45"))  # fresh
+            relay.write_json(os.path.join(d, "tempo.json"), {"fetched_at": "2026-12-31T11:03:19Z", "days": {}})
+            lines = relay.stale(now)
+            self.assertEqual(len(lines), 1)
+            self.assertIn("prices FR: 72 h behind", lines[0])  # 30/12, 31/12 and 01/01 missing
+            lines = relay.stale(now + dt.timedelta(days=1))
+            self.assertTrue(any(l.startswith("tempo:") for l in lines))
+            self.assertTrue(any("DE-LU" in l for l in lines))
+
+
 class Publish(unittest.TestCase):
     """06/12/2026: a run's push was rejected (« fetch first ») because main had moved during the run."""
 

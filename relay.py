@@ -4,12 +4,14 @@
   python3 relay.py tempo     # Tempo colours (RTE public calendar), current and previous season
   python3 relay.py prices    # day-ahead prices per bidding zone (Energy-Charts, CC BY 4.0 zones only)
   python3 relay.py config    # copies config.json (manual switches) to docs/v1/config.json
+  python3 relay.py health    # fails (exit 1) when a zone or Tempo is more than 36 h behind
 
 Standard library only. No user data ever reaches this relay: phones only download the files it writes.
 """
 import datetime as dt
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -33,6 +35,14 @@ PRICE_SPACING_S = 31
 # Price history kept per zone, in days before today.
 PRICE_DAYS_KEPT = 8
 PARIS = ZoneInfo("Europe/Paris")
+# 29/12-31/12/2026: Energy-Charts answered 504 after 30 s for most zones; 5 min lost per zone made every run hit the
+# job's 30 min limit before publishing, so nothing (Tempo included) went out for 3 days. Each zone now gets at most
+# 2 calls of 25 s, the prices step stops starting zones after PRICE_BUDGET_S, and each zone is published once read.
+PRICE_TIMEOUT_S = 25
+PRICE_TRIES = 2
+PRICE_BUDGET_S = 15 * 60
+# A zone (or Tempo) whose data is older than this fails the health step, so the run is marked failed.
+STALE_HOURS = 36
 
 
 def now_utc():
@@ -43,24 +53,26 @@ def iso(t):
     return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def get_json(url, tries=3):
-    """GET a JSON document; waits on 429/5xx (Retry-After honoured, at most 120 s) and retries."""
+def get_json(url, tries=3, timeout=40, max_wait=120):
+    """GET a JSON document; waits on 429/5xx (Retry-After honoured, at most max_wait s) and retries."""
     last = None
     for attempt in range(tries):
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=40) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             last = e
             if e.code == 429 or e.code >= 500:
-                wait = e.headers.get("Retry-After")
-                time.sleep(min(int(wait) if wait and wait.isdigit() else 30 * (attempt + 1), 120))
+                if attempt + 1 < tries:
+                    wait = e.headers.get("Retry-After")
+                    time.sleep(min(int(wait) if wait and wait.isdigit() else 30 * (attempt + 1), max_wait))
                 continue
             raise
         except (urllib.error.URLError, TimeoutError) as e:
             last = e
-            time.sleep(10 * (attempt + 1))
+            if attempt + 1 < tries:
+                time.sleep(min(10 * (attempt + 1), max_wait))
     raise RuntimeError(f"{url}: {last}")
 
 
@@ -200,8 +212,16 @@ def zone_disabled(cfg, zone):
     return zone not in cfg.get("price_zones", {}) or not cfg["price_zones"][zone]
 
 
-def run_prices(only=None, today=None, hour=None):
+def publish():
+    """Pushes docs/ now (RELAY_PUBLISH=1, set by the workflow), so a slow zone after this one cannot hold it back."""
+    if os.environ.get("RELAY_PUBLISH") == "1":
+        subprocess.run([os.path.join(ROOT, "publish.sh")], cwd=ROOT, check=False)
+
+
+def run_prices(only=None, today=None, hour=None, budget_s=None):
     cfg = load_config()
+    started = time.monotonic()
+    budget_s = PRICE_BUDGET_S if budget_s is None else budget_s
     zones = [z for z in cfg.get("price_zones", {}) if not only or z in only]
     now = dt.datetime.now(PARIS)
     today = today or now.date()
@@ -224,12 +244,16 @@ def run_prices(only=None, today=None, hour=None):
                                                ZoneInfo(old.get("timezone") or "Europe/Paris")):
             print(f"prices {zone}: {wanted} already complete")
             continue
+        if time.monotonic() - started > budget_s:
+            print(f"prices: time budget spent, {zone} and the zones after it wait for the next run", file=sys.stderr)
+            break
         if calls:
             time.sleep(PRICE_SPACING_S)
         calls += 1
         try:
             doc = get_json(PRICE_URL.format(zone=zone, start=(today - dt.timedelta(days=1)).isoformat(),
-                                            end=tomorrow.isoformat()))
+                                            end=tomorrow.isoformat()),
+                           tries=PRICE_TRIES, timeout=PRICE_TIMEOUT_S, max_wait=PRICE_SPACING_S)
         except Exception as e:
             print(f"prices {zone}: failed ({e}), previous file kept", file=sys.stderr)
             continue
@@ -239,6 +263,7 @@ def run_prices(only=None, today=None, hour=None):
             write_json(path, {"schema": 1, "zone": zone, "enabled": False, "points": [], "licence": licence,
                               "fetched_at": iso(now_utc())})
             print(f"prices {zone}: licence is not CC BY ({licence}), zone emptied")
+            publish()
             continue
         data = {
             "schema": 1,
@@ -255,6 +280,8 @@ def run_prices(only=None, today=None, hour=None):
         }
         changed = write_json(path, data)
         print(f"prices {zone}: {len(points)} new points, {len(data['points'])} kept, changed={changed}")
+        if changed:
+            publish()
         # Europe's day-ahead auction is coupled: its results come out for every zone at once. A zone still without
         # tomorrow means none has it yet: the other zones would cost one spaced call each (31 s) for nothing.
         if wanted == tomorrow and not has_full_day(data["points"], wanted, ZoneInfo(tz or "Europe/Paris")):
@@ -262,6 +289,47 @@ def run_prices(only=None, today=None, hour=None):
             if rest:
                 print(f"prices: {wanted} not published yet, {len(rest)} zones left for the next run")
             break
+
+
+def stale(now=None):
+    """Lines naming every enabled zone, and Tempo, that is more than STALE_HOURS behind; empty when all is fresh.
+    A zone is behind by the time between the end of its last price and the end of today (Paris); Tempo by the age
+    of its last successful read."""
+    now = now or now_utc()
+    cfg = load_config()
+    end_today = dt.datetime.combine(now.astimezone(PARIS).date() + dt.timedelta(days=1), dt.time(), PARIS)
+    out = []
+    for zone in cfg.get("price_zones", {}):
+        if zone_disabled(cfg, zone):
+            continue
+        doc = read_json(os.path.join(OUT, "prices", f"{zone}.json"), {})
+        if not doc.get("enabled", True):
+            continue
+        pts = doc.get("points") or []
+        if not pts:
+            out.append(f"prices {zone}: no price at all")
+            continue
+        last_end = dt.datetime.fromtimestamp(pts[-1][0] + 60 * (doc.get("step_min") or 15), dt.timezone.utc)
+        late = (end_today - last_end).total_seconds() / 3600
+        if late > STALE_HOURS:
+            out.append(f"prices {zone}: {late:.0f} h behind (last price ends {iso(last_end)})")
+    tempo = read_json(os.path.join(OUT, "tempo.json"), {})
+    try:
+        age = (now - dt.datetime.fromisoformat(tempo["fetched_at"].replace("Z", "+00:00"))).total_seconds() / 3600
+    except (KeyError, ValueError):
+        age = float("inf")
+    if age > STALE_HOURS:
+        out.append(f"tempo: last read {age:.0f} h ago")
+    return out
+
+
+def run_health():
+    lines = stale()
+    for line in lines:
+        print(f"STALE {line}", file=sys.stderr)
+    if lines:
+        sys.exit(1)
+    print("health: every zone and Tempo are fresh")
 
 
 def run_config():
@@ -279,5 +347,7 @@ if __name__ == "__main__":
         run_prices(only=sys.argv[2:] or None)
     elif cmd == "config":
         run_config()
+    elif cmd == "health":
+        run_health()
     else:
         sys.exit(__doc__)

@@ -23,7 +23,7 @@ concurrency:
 jobs:
   relay:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       # the latest main, not the commit the run was queued on: a run waiting in the concurrency group would otherwise
       # start from a tree the previous run's publish has already moved past
@@ -35,10 +35,19 @@ jobs:
           python-version: '3.13'
       - name: Tests
         run: python3 -m unittest -q
+      # Tempo goes out first, on its own: a slow price source must never hold back tomorrow's colour
       - name: Tempo
         run: python3 relay.py tempo
+      - name: Publish Tempo
+        if: ${{ !cancelled() }}
+        run: ./publish.sh
+      # each zone is pushed as soon as it is read (RELAY_PUBLISH); a zone gets 2 calls of 25 s at most and the step
+      # stops starting zones after 15 min, so the job never reaches its limit before publishing
       - name: Prices
         if: ${{ !cancelled() }}
+        timeout-minutes: 22
+        env:
+          RELAY_PUBLISH: "1"
         run: python3 relay.py prices
       - name: Config
         if: ${{ !cancelled() }}
@@ -47,3 +56,8 @@ jobs:
         if: ${{ !cancelled() }}
         # rebases and retries when main moved during the run (06/12/2026: a push rejected with « fetch first »)
         run: ./publish.sh
+      # fails the run (GitHub mails the owner) when a zone or Tempo is more than 36 h behind: 29/12-31/12/2026 the
+      # prices stopped for 3 days without a signal
+      - name: Health
+        if: ${{ !cancelled() }}
+        run: python3 relay.py health
