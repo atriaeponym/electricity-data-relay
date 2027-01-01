@@ -264,6 +264,20 @@ class SmardFallback(unittest.TestCase):
             self.assertEqual(get.call_count, 1)
             self.assertFalse(os.path.exists(os.path.join(d, "prices", "CZ.json")))
 
+    def test_every_fallback_zone_has_its_smard_filter(self):
+        # filters matched on 01/01/2027 against the relay's Energy-Charts copy: 0 gap over 7 to 9 days
+        self.assertEqual(relay.SMARD_FILTERS, {"FR": 254, "PL": 257, "SE4": 258, "HU": 262})
+
+    def test_hungary_falls_back_to_smard(self):
+        self.answers = {k.replace("/254/", "/262/").replace("254_DE", "262_DE"): v for k, v in self.answers.items()}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"HU": True}}), \
+                mock.patch.object(relay, "get_json", side_effect=self.fake):
+            relay.run_prices(today=self.day, hour=9)
+            hu = relay.read_json(os.path.join(d, "prices", "HU.json"), {})
+        self.assertEqual((hu["via"], len(hu["points"])), ("SMARD.de (Bundesnetzagentur)", 3 * 96))
+
     def test_hungary_gets_three_tries_of_60_s_within_the_budget(self):
         for budget, expected in ((relay.PRICE_BUDGET_S, (3, 60)), (200, (relay.PRICE_TRIES, relay.PRICE_TIMEOUT_S))):
             with tempfile.TemporaryDirectory() as d, \
@@ -271,7 +285,8 @@ class SmardFallback(unittest.TestCase):
                     mock.patch.object(relay, "load_config", return_value={"price_zones": {"HU": True}}), \
                     mock.patch.object(relay, "get_json", side_effect=RuntimeError("504")) as get:
                 relay.run_prices(today=self.day, hour=9, budget_s=budget)
-                self.assertEqual((get.call_args.kwargs["tries"], get.call_args.kwargs["timeout"]), expected)
+                first = get.call_args_list[0].kwargs
+                self.assertEqual((first["tries"], first["timeout"]), expected)
 
 
 class HealthOncePerOutage(unittest.TestCase):

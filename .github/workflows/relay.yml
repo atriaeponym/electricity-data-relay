@@ -41,7 +41,7 @@ jobs:
       - name: Publish Tempo
         if: ${{ !cancelled() }}
         run: ./publish.sh
-      # each zone is pushed as soon as it is read (RELAY_PUBLISH); a zone gets 2 calls of 25 s (HU: 3 of 60 s, FR, PL, SE4: then SMARD.de) and the step
+      # each zone is pushed as soon as it is read (RELAY_PUBLISH); a zone gets 2 calls of 25 s (HU: 3 of 60 s; FR, PL, SE4, HU: then SMARD.de) and the step
       # stops starting zones after 15 min, so the job never reaches its limit before publishing
       - name: Prices
         if: ${{ !cancelled() }}

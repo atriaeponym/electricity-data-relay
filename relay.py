@@ -3,7 +3,7 @@
 
   python3 relay.py tempo     # Tempo colours (RTE public calendar), current and previous season
   python3 relay.py prices    # day-ahead prices per bidding zone (Energy-Charts, CC BY 4.0 zones only; SMARD.de
-                             # directly for FR, PL and SE4 when Energy-Charts fails)
+                             # directly for FR, PL, SE4 and HU when Energy-Charts fails)
   python3 relay.py config    # copies config.json (manual switches) to docs/v1/config.json
   python3 relay.py health    # fails (exit 1) once per outage: when a zone newly falls 24 h behind, or Tempo 36 h
 
@@ -32,7 +32,7 @@ PRICE_URL = "https://api.energy-charts.info/v2/price?bzn={zone}&start={start}&en
 # credit « Bundesnetzagentur | SMARD.de » (smard.de/home/datennutzung). Used only when Energy-Charts fails.
 SMARD_INDEX = "https://www.smard.de/app/chart_data/{f}/DE/index_quarterhour.json"
 SMARD_SERIES = "https://www.smard.de/app/chart_data/{f}/DE/{f}_DE_quarterhour_{ts}.json"
-SMARD_FILTERS = {"FR": 254, "PL": 257, "SE4": 258}
+SMARD_FILTERS = {"FR": 254, "PL": 257, "SE4": 258, "HU": 262}
 SMARD_LICENCE = "CC BY 4.0 (creativecommons.org/licenses/by/4.0) from Bundesnetzagentur | SMARD.de"
 
 COLOURS = {"BLUE", "WHITE", "RED"}
@@ -49,8 +49,8 @@ PARIS = ZoneInfo("Europe/Paris")
 PRICE_TIMEOUT_S = 25
 PRICE_TRIES = 2
 PRICE_BUDGET_S = 15 * 60
-# Zones without a SMARD copy get a longer wait and 2 more tries, while the price budget allows (at most 3 x 60 s
-# plus 2 waits of 31 s a zone).
+# Hungary gets a longer wait and 2 more tries on Energy-Charts, while the price budget allows (at most 3 x 60 s
+# plus 2 waits of 31 s), before SMARD.de.
 PRICE_SLOW_ZONES = {"HU": (3, 60)}
 # A zone (or Tempo) whose data is older than this is late. The health step fails the run once per outage: the late
 # keys already reported are kept in docs/v1/health.json, a key leaves it when its data is back, and a run fails again
