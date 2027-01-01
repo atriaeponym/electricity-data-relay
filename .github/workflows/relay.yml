@@ -52,12 +52,13 @@ jobs:
       - name: Config
         if: ${{ !cancelled() }}
         run: python3 relay.py config
+      # fails the run (GitHub mails the owner) once per outage, when a zone or Tempo newly falls 36 h behind
+      # (29/12-31/12/2026: the prices stopped for 3 days without a signal); the keys already reported are kept in
+      # docs/v1/health.json, published just after, so the next runs end green while the state stays in their summary
+      - name: Health
+        if: ${{ !cancelled() }}
+        run: python3 relay.py health
       - name: Publish
         if: ${{ !cancelled() }}
         # rebases and retries when main moved during the run (06/12/2026: a push rejected with « fetch first »)
         run: ./publish.sh
-      # fails the run (GitHub mails the owner) when a zone or Tempo is more than 36 h behind: 29/12-31/12/2026 the
-      # prices stopped for 3 days without a signal
-      - name: Health
-        if: ${{ !cancelled() }}
-        run: python3 relay.py health

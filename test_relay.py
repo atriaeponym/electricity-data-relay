@@ -196,6 +196,32 @@ class SlowSource(unittest.TestCase):
             self.assertTrue(any("DE-LU" in l for l in lines))
 
 
+class HealthOncePerOutage(unittest.TestCase):
+    def test_fails_once_per_outage_and_forgets_a_zone_that_is_back(self):
+        now = dt.datetime(2027, 1, 1, 1, 30, tzinfo=dt.timezone.utc)
+        def zone(last_paris):
+            t = int(dt.datetime.fromisoformat(last_paris).replace(tzinfo=PARIS).timestamp())
+            return {"enabled": True, "step_min": 15, "points": [[t, 50.0]]}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(relay, "OUT", d), \
+                mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": os.path.join(d, "summary.md")}), \
+                mock.patch.object(relay, "load_config", return_value={"price_zones": {"FR": True, "BE": True}}):
+            w = lambda z, last: relay.write_json(os.path.join(d, "prices", f"{z}.json"), zone(last))
+            relay.write_json(os.path.join(d, "tempo.json"), {"fetched_at": "2027-01-01T01:00:00Z", "days": {}})
+            w("FR", "2026-12-29T23:45"); w("BE", "2026-12-31T23:45")
+            self.assertEqual(relay.run_health(now), 1)      # FR falls behind: one failure
+            self.assertEqual(relay.run_health(now), 0)      # still behind: green, no second mail
+            w("BE", "2026-12-29T23:45")
+            self.assertEqual(relay.run_health(now), 1)      # a new zone falls: one more
+            self.assertEqual(relay.run_health(now), 0)
+            w("FR", "2027-01-01T23:45")
+            self.assertEqual(relay.run_health(now), 0)      # FR back: forgotten
+            self.assertEqual(relay.read_json(os.path.join(d, "health.json"), {})["reported"], ["prices BE"])
+            w("FR", "2026-12-29T23:45")
+            self.assertEqual(relay.run_health(now), 1)      # FR falls again: a new outage, reported again
+            self.assertIn("prices FR", open(os.path.join(d, "summary.md")).read())
+
+
 class Publish(unittest.TestCase):
     """06/12/2026: a run's push was rejected (« fetch first ») because main had moved during the run."""
 

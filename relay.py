@@ -4,7 +4,7 @@
   python3 relay.py tempo     # Tempo colours (RTE public calendar), current and previous season
   python3 relay.py prices    # day-ahead prices per bidding zone (Energy-Charts, CC BY 4.0 zones only)
   python3 relay.py config    # copies config.json (manual switches) to docs/v1/config.json
-  python3 relay.py health    # fails (exit 1) when a zone or Tempo is more than 36 h behind
+  python3 relay.py health    # fails (exit 1) once per outage: when a zone or Tempo newly falls 36 h behind
 
 Standard library only. No user data ever reaches this relay: phones only download the files it writes.
 """
@@ -41,7 +41,9 @@ PARIS = ZoneInfo("Europe/Paris")
 PRICE_TIMEOUT_S = 25
 PRICE_TRIES = 2
 PRICE_BUDGET_S = 15 * 60
-# A zone (or Tempo) whose data is older than this fails the health step, so the run is marked failed.
+# A zone (or Tempo) whose data is older than this is late. The health step fails the run once per outage: the late
+# keys already reported are kept in docs/v1/health.json, a key leaves it when its data is back, and a run fails again
+# only when a new key falls behind (the relay runs every 10 min at times: one mail per outage, not dozens a day).
 STALE_HOURS = 36
 
 
@@ -323,13 +325,26 @@ def stale(now=None):
     return out
 
 
-def run_health():
-    lines = stale()
-    for line in lines:
-        print(f"STALE {line}", file=sys.stderr)
-    if lines:
-        sys.exit(1)
-    print("health: every zone and Tempo are fresh")
+def run_health(now=None):
+    lines = stale(now)
+    late = {line.split(":")[0]: line for line in lines}   # « prices FR » or « tempo »
+    path = os.path.join(OUT, "health.json")
+    reported = set(read_json(path, {}).get("reported", []))
+    new = sorted(set(late) - reported)
+    back = sorted(reported - set(late))
+    # keys only (no hours), under fetched_at: the file changes, and is committed, only when a key comes or goes
+    write_json(path, {"schema": 1, "fetched_at": iso(now or now_utc()), "reported": sorted(late)})
+    summary = ["## Relay health", ""] + ([f"- {l}" for l in sorted(late.values())] or ["Every zone and Tempo are fresh."])
+    if new:
+        summary += ["", f"New since the last report: {', '.join(new)}"]
+    if back:
+        summary += ["", f"Back: {', '.join(back)}"]
+    text = "\n".join(summary) + "\n"
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(text)
+    return 1 if new else 0
 
 
 def run_config():
@@ -348,6 +363,6 @@ if __name__ == "__main__":
     elif cmd == "config":
         run_config()
     elif cmd == "health":
-        run_health()
+        sys.exit(run_health())
     else:
         sys.exit(__doc__)
